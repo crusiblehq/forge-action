@@ -144,6 +144,36 @@ inputs:
     description: op dispatch only. On a 422 naming unexpected inputs, redispatch once without them. Set false to disable.
     required: false
     default: 'true'
+  runners-token:
+    description: >-
+      op runners and the pool read of op dispatch. An already-minted token with repository administration read, masked, used only for the runners read.
+      Empty = read with `token`. The action never mints a token and holds no private key.
+    required: false
+    default: ''
+  pool-input:
+    description: >-
+      op dispatch only. Name of the dispatch input that receives the pool, for example pool. Empty = no pool routing.
+      The value `arc` is sent only when every rule holds; host sends nothing.
+    required: false
+    default: ''
+  pool-enabled:
+    description: op dispatch pool routing kill switch. Only the string true enables it; anything else dispatches to host.
+    required: false
+    default: ''
+  pool-arc-max:
+    description: >-
+      op dispatch pool routing. The most ARC runners that can register, from a repository variable. No default: empty, non-integer or below 1
+      routes to host with reason "arc max unset".
+    required: false
+    default: ''
+  pool-host-label:
+    description: op dispatch pool routing. Label that marks a host runner. An online runner without a job that carries it is host-idle.
+    required: false
+    default: ''
+  pool-arc-name-prefix:
+    description: op dispatch pool routing. Runner name prefix that marks an ARC runner (ARC runners carry no labels in the API).
+    required: false
+    default: ''
   workflow:
     description: File name or id of the workflow to dispatch, for example ci.yml. It needs an on.workflow_dispatch trigger. Required in gate mode and for op dispatch.
     required: false

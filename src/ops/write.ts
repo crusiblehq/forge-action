@@ -1,5 +1,6 @@
 // Write ops: status, label, dispatch.
 import { Unreadable, type Api } from './api.js'
+import { choosePool, type PoolDecision } from './pool.js'
 import { list, SHA, type OpInputs, type OpDeps } from './shared.js'
 
 export const GATES_MAX = 4096
@@ -53,13 +54,24 @@ const unexpected = (msg: string | undefined): string[] => {
   return m ? [...m[1]!.matchAll(/"([^"]+)"/g)].map((x) => x[1]!) : []
 }
 
-export async function dispatch(api: Api, i: OpInputs, { log }: OpDeps) {
+export async function dispatch(api: Api, i: OpInputs, { log, runnersApi }: OpDeps) {
   if (!i.workflow || !i.ref) throw new Unreadable('dispatch needs workflow and ref')
   const inputs: Record<string, string> = i.inputs ? JSON.parse(i.inputs) : {}
   if (i.pr) inputs.pr = String(i.pr)
   if (i.gates) {
     if (Buffer.byteLength(i.gates) > GATES_MAX) throw new Unreadable(`gates above ${GATES_MAX} bytes refused`)
     inputs.gates = i.gates
+  }
+  // Pool routing: only when pool-input names the dispatch input. Any failure is host, and host sends nothing.
+  let pool: PoolDecision | undefined
+  if (i['pool-input']) {
+    try {
+      pool = await choosePool(api, runnersApi ?? api, i)
+    } catch (e) {
+      pool = { pool: 'host', why: (e as Error).message.slice(0, 160) }
+    }
+    if (pool.pool === 'arc') inputs[i['pool-input']] = 'arc'
+    log(`pool=${pool.pool} reason=${pool.why}`)
   }
   const dropped: string[] = []
   for (;;) {
@@ -70,7 +82,8 @@ export async function dispatch(api: Api, i: OpInputs, { log }: OpDeps) {
         body: { ref: i.ref, inputs }
       }
     )
-    if (r.status === 204) return { verdict: 'ok', dropped, ok: true }
+    if (r.status === 204)
+      return { verdict: 'ok', dropped, ok: true, ...(pool ? { pool: pool.pool, pool_reason: pool.why } : {}) }
     const names = r.status === 422 ? unexpected(r.data?.message).filter((n) => n in inputs) : []
     if (names.length && i['retry-unknown-inputs'] !== 'false' && !dropped.length) {
       for (const n of names) delete inputs[n]

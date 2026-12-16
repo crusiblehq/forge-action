@@ -34893,10 +34893,10 @@ async function runs(api, i) {
     return { verdict: 'ok', runs: out, ok: true };
 }
 // scope=org (default) reads the owner's runners, scope=repo the repository's. `labels` selects the counted labels.
-async function runners(api, i) {
+async function runners(api, i, d) {
     const org = i.repository.split('/')[0];
     const path = i.scope === 'repo' ? `/repos/${i.repository}/actions/runners` : `/orgs/${org}/actions/runners`;
-    const rows = await pages(api, path, {}, 'runners', Number(i['max-pages'] || 5));
+    const rows = await pages(d?.runnersApi ?? api, path, {}, 'runners', Number(i['max-pages'] || 5));
     const tally = (rs) => ({
         total: rs.length,
         online: rs.filter((r) => r.status === 'online').length,
@@ -35260,6 +35260,91 @@ async function bodyText(api, i) {
     return { verdict: 'ok', title_chars: title.length, body_chars: body.length, ok: true };
 }
 
+// Pool routing for op dispatch: pick the runner pool from live runner capacity, at dispatch time only.
+const host = (why) => ({ pool: 'host', why });
+/** Does the workflow text declare `name` under on.workflow_dispatch.inputs? An indentation scan, no YAML dependency. */
+function declaresInput(text, name) {
+    if (typeof text !== 'string' || !/^[\w-]+$/.test(name))
+        return false;
+    const lines = text.split('\n');
+    const indent = (l) => l.length - l.trimStart().length;
+    const blank = (l) => l.trim() === '' || l.trimStart().startsWith('#');
+    const wd = lines.findIndex((l) => /^\s*workflow_dispatch:\s*(#.*)?$/.test(l));
+    if (wd < 0)
+        return false;
+    const base = indent(lines[wd]);
+    const key = new RegExp(`^\\s*${name}:\\s*(#.*)?$`);
+    let inputsIndent = -1;
+    let keyIndent = -1;
+    let seenInputs = false;
+    for (let i = wd + 1; i < lines.length; i++) {
+        const l = lines[i];
+        if (blank(l))
+            continue;
+        const n = indent(l);
+        if (n <= base)
+            return false;
+        if (!seenInputs) {
+            if (/^\s*inputs:\s*(#.*)?$/.test(l)) {
+                seenInputs = true;
+                inputsIndent = n;
+            }
+            continue;
+        }
+        if (n <= inputsIndent)
+            return false;
+        if (keyIndent < 0)
+            keyIndent = n;
+        if (n === keyIndent && key.test(l))
+            return true;
+    }
+    return false;
+}
+/**
+ * The pool rule. `arc` only when every step holds, anything unreadable is `host`:
+ * 1. pool-enabled is `true` (the kill switch).  2. pool-arc-max is an integer of at least 1; there is no default.
+ * 3. no online, idle runner carries pool-host-label.  4. fewer online runners named pool-arc-name-prefix* than pool-arc-max.
+ * 5. the head's workflow declares the input (a head cut before it answers 422).
+ * `runners` reads with runners-token when set, else with the job token; `api` reads the workflow file.
+ */
+async function choosePool(api, runners, i) {
+    if (i['pool-enabled'] !== 'true')
+        return host('pool routing is off (pool-enabled is not true)');
+    const max = /^\d+$/.test(i['pool-arc-max'] ?? '') ? Number(i['pool-arc-max']) : 0;
+    if (max < 1)
+        return host('arc max unset');
+    const hostLabel = i['pool-host-label'] ?? '';
+    const prefix = i['pool-arc-name-prefix'] ?? '';
+    if (!hostLabel || !prefix)
+        return host('pool-host-label or pool-arc-name-prefix unset');
+    let rows;
+    try {
+        rows = await pages(runners, `/repos/${i.repository}/actions/runners`, {}, 'runners', Number(i['max-pages'] || 5));
+    }
+    catch (e) {
+        return host(`runners unreadable: ${e.message.slice(0, 120)}`);
+    }
+    const online = rows.filter((r) => r.status === 'online');
+    const idle = online.filter((r) => !r.busy && (r.labels ?? []).some((l) => l.name === hostLabel)).length;
+    const arc = online.filter((r) => r.name.startsWith(prefix)).length;
+    const nums = `host idle ${idle}, arc registered ${arc} of max ${max}`;
+    if (idle > 0)
+        return host(nums);
+    if (arc >= max)
+        return host(`${nums}: both pools full`);
+    let declared;
+    try {
+        const f = await api.read(`/repos/${i.repository}/contents/.github/workflows/${encodeURIComponent(i.workflow)}`, {
+            query: { ref: i.ref }
+        });
+        declared = !!f && declaresInput(Buffer.from(f.content ?? '', 'base64').toString('utf8'), i['pool-input']);
+    }
+    catch (e) {
+        throw new Unreadable(`pool: workflow read failed: ${e.message}`);
+    }
+    return declared ? { pool: 'arc', why: nums } : host(`${nums}: head workflow lacks the ${i['pool-input']} input`);
+}
+
 // Write ops: status, label, dispatch.
 const GATES_MAX = 4096;
 const STATES = ['pending', 'success', 'failure', 'error'];
@@ -35319,7 +35404,7 @@ const unexpected = (msg) => {
     const m = /Unexpected inputs provided: \[([^\]]*)\]/.exec(msg ?? '');
     return m ? [...m[1].matchAll(/"([^"]+)"/g)].map((x) => x[1]) : [];
 };
-async function dispatch$1(api, i, { log }) {
+async function dispatch$1(api, i, { log, runnersApi }) {
     if (!i.workflow || !i.ref)
         throw new Unreadable('dispatch needs workflow and ref');
     const inputs = i.inputs ? JSON.parse(i.inputs) : {};
@@ -35330,13 +35415,26 @@ async function dispatch$1(api, i, { log }) {
             throw new Unreadable(`gates above ${GATES_MAX} bytes refused`);
         inputs.gates = i.gates;
     }
+    // Pool routing: only when pool-input names the dispatch input. Any failure is host, and host sends nothing.
+    let pool;
+    if (i['pool-input']) {
+        try {
+            pool = await choosePool(api, runnersApi ?? api, i);
+        }
+        catch (e) {
+            pool = { pool: 'host', why: e.message.slice(0, 160) };
+        }
+        if (pool.pool === 'arc')
+            inputs[i['pool-input']] = 'arc';
+        log(`pool=${pool.pool} reason=${pool.why}`);
+    }
     const dropped = [];
     for (;;) {
         const r = await api.request('POST', `/repos/${i.repository}/actions/workflows/${encodeURIComponent(i.workflow)}/dispatches`, {
             body: { ref: i.ref, inputs }
         });
         if (r.status === 204)
-            return { verdict: 'ok', dropped, ok: true };
+            return { verdict: 'ok', dropped, ok: true, ...(pool ? { pool: pool.pool, pool_reason: pool.why } : {}) };
         const names = r.status === 422 ? unexpected(r.data?.message).filter((n) => n in inputs) : [];
         if (names.length && i['retry-unknown-inputs'] !== 'false' && !dropped.length) {
             for (const n of names)
@@ -35405,12 +35503,19 @@ const OP_INPUTS = [
     'dirty-reads',
     'reuse',
     'files',
-    'rereads'
+    'rereads',
+    'runners-token',
+    'pool-input',
+    'pool-enabled',
+    'pool-arc-max',
+    'pool-host-label',
+    'pool-arc-name-prefix'
 ];
 /** Returns the process exit code. */
 async function execOp(env) {
     const i = Object.fromEntries(OP_INPUTS.map((n) => [n, env.get(n)]));
     env.mask(i.token);
+    env.mask(i['runners-token']);
     try {
         if (!i.token)
             throw new Unreadable('token input is required');
@@ -35420,13 +35525,18 @@ async function execOp(env) {
         if (!op)
             throw new Unreadable(`unknown op: ${i.op}`);
         const api = client({ token: i.token, ...env.client });
-        const res = await op(api, i, { sleep: env.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))), log: env.log });
+        const runnersApi = i['runners-token'] ? client({ token: i['runners-token'], ...env.client }) : api;
+        const res = await op(api, i, {
+            sleep: env.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))),
+            log: env.log,
+            runnersApi
+        });
         env.output('verdict', JSON.stringify(res));
         env.output('ok', String(!!res.ok));
         return 0;
     }
     catch (e) {
-        const msg = scrub(e.message, i.token ?? '');
+        const msg = scrub(scrub(e.message, i.token ?? ''), i['runners-token'] ?? '');
         env.error(`${i.op || 'forge-action'}: ${msg}`);
         env.output('verdict', JSON.stringify({ verdict: 'unreadable', why: msg.slice(0, 200) }));
         env.output('ok', 'false');

@@ -101,7 +101,7 @@ A JSON array, from a repository variable. Each entry gives a label (an exact nam
 
 ## Operations (`op`)
 
-Set `op` to run one GitHub operation instead of the gate. The token is the single `token` input; the action never mints or prints it.
+Set `op` to run one GitHub operation instead of the gate. The token is the `token` input; the action never mints or prints it. `runners-token` (optional) is a second, already-minted token for the runners read only.
 Write ops: `status` (write or read a commit status), `label` (add and remove PR labels), `dispatch` (workflow dispatch with `pr` and `gates`;
 a 422 naming unexpected inputs redispatches once without them).
 Read ops: `files`, `ref`, `commit`, `tree`, `blob` (deduped by sha, 8 in flight), `pulls`, `runs`, `runners`, `pr-state` (state, expected head, mergeable, reused verdict, changed files: `closed|superseded|reused|conflict|ok`; outputs `draft` and `mergeable_state`), `dispatch-pin` (the dispatch target's tip must equal the expected `sha`; refuses otherwise), `body-text` (title and body written under `dest`, never to an output), `lane-last-green` (12-hex sha per lane over the newest `max-runs` runs; absent lanes are `missing`, not never-green; it scans completed `push` runs, so a lane green inside a failed or cancelled run counts as green, and a failed jobs read on any scanned run fails the whole op) and `run-jobs`. `pr-state` exits 0 for `closed`, `superseded`, `conflict` and `reused`: callers MUST gate on `outputs.ok == 'true'`, not on step success. A read that is incomplete fails;
@@ -120,6 +120,21 @@ Every input below is optional, and its default is the earlier behaviour except w
 | `reuse`                | `pr-state`     | `false` skips the `reused` check and its status reads. Default `true`.                                                                                                                                                                                                                                                                                                          |
 | `files`                | `pr-state`     | `false` skips the changed-files list and its count check. Default `true`.                                                                                                                                                                                                                                                                                                       |
 | `rereads`              | `dispatch-pin` | `1` re-reads the pull request once, with no wait, on a head or tip mismatch: `ok` (new head, `moved: true`), `moved` (second mismatch), `closed` or `not-ready` (draft). Default `0` throws.                                                                                                                                                                                    |
+
+### Pool routing (`op: dispatch`)
+
+`dispatch` MAY choose the runner pool from live runner capacity and send it as a workflow_dispatch input. The decision is made once, at dispatch time; a run already queued is never moved. The action holds no private key and mints no token: `runners-token` is an already-minted token, masked, used only for the runners read (empty = `token`). A token that can read `GET /repos/{repo}/actions/runners` needs repository administration read.
+
+| Input                  | Effect                                                                                                                                  |
+| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `pool-input`           | Name of the dispatch input that receives `arc`. Empty = no routing and no runners read.                                                 |
+| `pool-enabled`         | Kill switch. Only the string `true` routes; anything else is host.                                                                      |
+| `pool-arc-max`         | Most ARC runners that can register, from a repository variable. **No default**: empty, non-integer or below 1 is host, "arc max unset". |
+| `pool-host-label`      | Label that marks a host runner.                                                                                                         |
+| `pool-arc-name-prefix` | Runner name prefix that marks an ARC runner (the API returns ARC runners with no labels).                                               |
+| `runners-token`        | Token for the runners read only.                                                                                                        |
+
+Rule, in order: kill switch off, host. Arc max unset, host. Any online, not busy runner with `pool-host-label`, host. Online runners named `pool-arc-name-prefix*` at or over `pool-arc-max`, host (both pools full: queue on host). Otherwise `arc`, sent only when the workflow at `ref` declares the input under `on.workflow_dispatch.inputs`. A runners read that fails, is refused (403, 404) or pages out is host. Host sends no input. The verdict carries `pool` and `pool_reason`, and the log line `pool=<pool> reason=<numbers>`. Gate mode does not route pools.
 
 `dispatch-pin`: a non-empty `ref` must equal the live head ref of the pull request, byte for byte, or the op fails with `ref differs from the pull request head ref`.
 Branch names that the output sanitiser nulls in `head_ref` (for example `fix#12`) still pin and dispatch when passed as `ref`.
