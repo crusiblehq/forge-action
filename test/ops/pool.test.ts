@@ -96,6 +96,43 @@ it('missing host label or ARC prefix -> host', async () => {
   expect(r.verdict.pool).toBe('host')
 })
 
+it('a missing ARC prefix -> host', async () => {
+  const r = await run({ 'pool-arc-name-prefix': '' }, { status: 200, body: { runners: [] } })
+  expect(r.verdict.pool).toBe('host')
+  expect(r.verdict.pool_reason).toMatch(/unset/)
+})
+
+it('a runners list longer than max-pages -> host', async () => {
+  const full = { status: 200, body: { runners: host(true, 100) } }
+  const r = await run({ 'max-pages': '1' }, full)
+  expect(r.verdict.pool).toBe('host')
+  expect(r.verdict.pool_reason).toMatch(/runners unreadable.*more than 1 pages/)
+})
+
+it('a 422 that drops the pool input reports host, not arc', async () => {
+  const r = await exec(
+    'dispatch',
+    { ...base, 'retry-unknown-inputs': 'true' },
+    {
+      [D]: [{ status: 422, body: { message: 'Unexpected inputs provided: ["pool"]' } }, { status: 204 }],
+      [RUNNERS]: { status: 200, body: { runners: host(true, 3) } },
+      [FILE]: file(true)
+    }
+  )
+  expect(r.verdict.dropped).toEqual(['pool'])
+  expect(r.verdict.pool).toBe('host')
+  expect(r.verdict.pool_reason).toMatch(/dropped by a 422/)
+})
+
+it('a runners-token echoed by a failing runners read is scrubbed from the reason', async () => {
+  const r = await run(
+    { 'runners-token': 'rt_SECRET' },
+    { status: 403, body: { message: 'denied rt_SECRET tok_SECRET' } }
+  )
+  expect(r.verdict.pool_reason).not.toMatch(/rt_SECRET|tok_SECRET/)
+  expect(r.log.replace('::add-mask::rt_SECRET', '')).not.toMatch(/rt_SECRET/)
+})
+
 it('a runners read refused (403, 404) or failing -> host, the dispatch still goes out', async () => {
   for (const status of [403, 404, 500]) {
     const r = await run({}, { status, body: { message: 'nope' } })
