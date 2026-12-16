@@ -1,7 +1,10 @@
+import type { Api } from './api.js'
 export type OpInputs = Record<string, string | undefined> & { repository: string }
 export interface OpDeps {
   sleep(ms: number): Promise<void>
   log(line: string): void
+  /** Client for the runners read: runners-token when set, else the job token. */
+  runnersApi?: Api
 }
 export const list = (raw: string): string[] =>
   raw

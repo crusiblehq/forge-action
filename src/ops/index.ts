@@ -65,7 +65,13 @@ export const OP_INPUTS = [
   'dirty-reads',
   'reuse',
   'files',
-  'rereads'
+  'rereads',
+  'runners-token',
+  'pool-input',
+  'pool-enabled',
+  'pool-arc-max',
+  'pool-host-label',
+  'pool-arc-name-prefix'
 ] as const
 
 export interface OpEnv {
@@ -83,6 +89,7 @@ export interface OpEnv {
 export async function execOp(env: OpEnv): Promise<number> {
   const i = Object.fromEntries(OP_INPUTS.map((n) => [n, env.get(n)])) as OpInputs
   env.mask(i.token!)
+  env.mask(i['runners-token']!)
   try {
     if (!i.token) throw new Unreadable('token input is required')
     i.repository ||= env.repository
@@ -90,12 +97,17 @@ export async function execOp(env: OpEnv): Promise<number> {
     const op = OPS[i.op!]
     if (!op) throw new Unreadable(`unknown op: ${i.op}`)
     const api = client({ token: i.token, ...env.client })
-    const res = await op(api, i, { sleep: env.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))), log: env.log })
+    const runnersApi = i['runners-token'] ? client({ token: i['runners-token'], ...env.client }) : api
+    const res = await op(api, i, {
+      sleep: env.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))),
+      log: env.log,
+      runnersApi
+    })
     env.output('verdict', JSON.stringify(res))
     env.output('ok', String(!!res.ok))
     return 0
   } catch (e) {
-    const msg = scrub((e as Error).message, i.token ?? '')
+    const msg = scrub(scrub((e as Error).message, i.token ?? ''), i['runners-token'] ?? '')
     env.error(`${i.op || 'forge-action'}: ${msg}`)
     env.output('verdict', JSON.stringify({ verdict: 'unreadable', why: msg.slice(0, 200) }))
     env.output('ok', 'false')

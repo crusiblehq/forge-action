@@ -1,7 +1,7 @@
 // List reads: pulls, runs, runners. Reduced to the fields the dispatch pass uses.
 import { Unreadable, type Api } from './api.js'
 import { outName } from './safe.js'
-import { list, type OpInputs } from './shared.js'
+import { list, type OpDeps, type OpInputs } from './shared.js'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 export async function pages(
@@ -82,10 +82,10 @@ export async function runs(api: Api, i: OpInputs) {
 }
 
 // scope=org (default) reads the owner's runners, scope=repo the repository's. `labels` selects the counted labels.
-export async function runners(api: Api, i: OpInputs) {
+export async function runners(api: Api, i: OpInputs, d?: OpDeps) {
   const org = i.repository.split('/')[0]
   const path = i.scope === 'repo' ? `/repos/${i.repository}/actions/runners` : `/orgs/${org}/actions/runners`
-  const rows = await pages(api, path, {}, 'runners', Number(i['max-pages'] || 5))
+  const rows = await pages(d?.runnersApi ?? api, path, {}, 'runners', Number(i['max-pages'] || 5))
   const tally = (rs: any[]) => ({
     total: rs.length,
     online: rs.filter((r) => r.status === 'online').length,
