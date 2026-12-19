@@ -105,6 +105,7 @@ it('a queue read that fails or lacks total_count -> host, failing open with the 
   for (const q of [
     { status: 500, body: { message: 'boom' } },
     { status: 403, body: { message: 'denied' } },
+    { status: 404, body: {} },
     { status: 200, body: {} },
     { status: 200, body: { total_count: 'x' } }
   ]) {
