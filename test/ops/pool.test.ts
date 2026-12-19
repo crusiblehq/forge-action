@@ -4,6 +4,7 @@ import { exec } from './helpers.js'
 
 const D = 'POST /repos/o/r/actions/workflows/ci.yml/dispatches'
 const RUNNERS = 'GET /repos/o/r/actions/runners?per_page=100&page=1'
+const QUEUED = 'GET /repos/o/r/actions/workflows/ci.yml/runs?status=queued&per_page=1'
 const FILE = 'GET /repos/o/r/contents/.github/workflows/ci.yml?ref=feat'
 const yml = (withPool: boolean) =>
   `on:\n  workflow_dispatch:\n    inputs:\n      lane:\n        type: string\n${withPool ? '      pool:\n        type: string\n' : ''}jobs: {}\n`
@@ -32,30 +33,93 @@ const base = {
   'pool-arc-name-prefix': 'arc-r-',
   'retry-unknown-inputs': 'false'
 }
-const run = (over: Record<string, string>, runners: unknown, declared = true, extra: Record<string, unknown> = {}) =>
+const queued = (n: number) => ({ status: 200, body: { total_count: n, workflow_runs: [] } })
+const run = (
+  over: Record<string, string>,
+  runners: unknown,
+  declared = true,
+  extra: Record<string, unknown> = {},
+  q: unknown = queued(0)
+) =>
   exec(
     'dispatch',
     { ...base, ...over },
     {
       [D]: { status: 204 },
       [RUNNERS]: runners as never,
+      [QUEUED]: q as never,
       [FILE]: file(declared)
     },
     extra
   )
 
-it('host idle -> host, no pool input sent, no workflow read', async () => {
+it('idle 1 and queued 0 -> host, no pool input sent, no workflow read', async () => {
   const r = await run({}, { status: 200, body: { runners: [...host(true, 2), ...host(false, 1), ...arc(1)] } })
   expect(r.verdict.pool).toBe('host')
-  expect(r.verdict.pool_reason).toMatch(/host idle 1, arc registered 1 of max 3/)
+  expect(r.verdict.pool_reason).toMatch(/host idle 1, queued 0, arc registered 1 of max 3: host has idle capacity/)
   expect(r.calls.find((c) => c.key.includes('contents'))).toBeUndefined()
   expect(r.calls.at(-1)!.body.inputs).toEqual({ lane: 'ci', pr: '9' })
+})
+
+it('idle 4 with queued 88 -> arc: host is maxed', async () => {
+  const r = await run(
+    {},
+    { status: 200, body: { runners: [...host(false, 4), ...host(true, 25)] } },
+    true,
+    {},
+    queued(88)
+  )
+  expect(r.verdict.pool).toBe('arc')
+  expect(r.verdict.pool_reason).toMatch(/host idle 4, queued 88, arc registered 0 of max 3: host maxed/)
+  expect(r.calls.at(-1)!.body.inputs).toEqual({ lane: 'ci', pr: '9', pool: 'arc' })
+  expect(r.log).toMatch(/pool=arc reason=host idle 4, queued 88/)
+})
+
+it('idle 4 with queued 2 -> host', async () => {
+  const r = await run({}, { status: 200, body: { runners: host(false, 4) } }, true, {}, queued(2))
+  expect(r.verdict.pool).toBe('host')
+  expect(r.verdict.pool_reason).toMatch(/idle 4, queued 2.*idle capacity/)
+  expect(r.calls.at(-1)!.body.inputs.pool).toBeUndefined()
+})
+
+it('idle equal to queued counts as maxed -> arc', async () => {
+  const r = await run({}, { status: 200, body: { runners: host(false, 4) } }, true, {}, queued(4))
+  expect(r.verdict.pool).toBe('arc')
+})
+
+it('idle 0 -> arc without a queue read', async () => {
+  const r = await run({}, { status: 200, body: { runners: host(true, 5) } })
+  expect(r.verdict.pool).toBe('arc')
+  expect(r.verdict.pool_reason).toMatch(/host idle 0, queued unread/)
+  expect(r.calls.some((c) => c.key.includes('workflows/ci.yml/runs'))).toBe(false)
+})
+
+it('ARC at max -> host even when idle <= queued, and the queue is not read', async () => {
+  const r = await run({}, { status: 200, body: { runners: [...host(false, 4), ...arc(3)] } }, true, {}, queued(88))
+  expect(r.verdict.pool).toBe('host')
+  expect(r.verdict.pool_reason).toMatch(/both pools full/)
+  expect(r.calls.some((c) => c.key.includes('workflows/ci.yml/runs'))).toBe(false)
+})
+
+it('a queue read that fails or lacks total_count -> host, failing open with the reason, dispatch still sent', async () => {
+  for (const q of [
+    { status: 500, body: { message: 'boom' } },
+    { status: 403, body: { message: 'denied' } },
+    { status: 200, body: {} },
+    { status: 200, body: { total_count: 'x' } }
+  ]) {
+    const r = await run({}, { status: 200, body: { runners: host(false, 4) } }, true, {}, q)
+    expect(r.code).toBe(0)
+    expect(r.verdict.pool).toBe('host')
+    expect(r.verdict.pool_reason).toMatch(/queue unreadable, failing open/)
+    expect(r.calls.at(-1)!.key).toBe(D)
+  }
 })
 
 it('host full and ARC under max -> arc, and the pool input is sent', async () => {
   const r = await run({}, { status: 200, body: { runners: [...host(true, 27), ...arc(2)] } })
   expect(r.verdict.pool).toBe('arc')
-  expect(r.verdict.pool_reason).toMatch(/host idle 0, arc registered 2 of max 3/)
+  expect(r.verdict.pool_reason).toMatch(/host idle 0, queued unread, arc registered 2 of max 3/)
   expect(r.calls.at(-1)!.body.inputs).toEqual({ lane: 'ci', pr: '9', pool: 'arc' })
   expect(r.log).toMatch(/pool=arc reason=/)
 })
