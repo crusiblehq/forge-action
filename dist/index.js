@@ -35300,12 +35300,24 @@ function declaresInput(text, name) {
     }
     return false;
 }
+/** Queued runs of the dispatched workflow: each holds at least one host-bound job waiting, so this is a lower bound on queued host jobs. */
+async function queuedRuns(api, i) {
+    const d = await api.read(`/repos/${i.repository}/actions/workflows/${encodeURIComponent(i.workflow)}/runs`, {
+        query: { status: 'queued', per_page: 1 }
+    });
+    const n = d?.total_count;
+    if (typeof n !== 'number' || !Number.isInteger(n) || n < 0)
+        throw new Unreadable('queued runs: no total_count');
+    return n;
+}
 /**
  * The pool rule. `arc` only when every step holds, anything unreadable is `host`:
  * 1. pool-enabled is `true` (the kill switch).  2. pool-arc-max is an integer of at least 1; there is no default.
- * 3. no online, idle runner carries pool-host-label.  4. fewer online runners named pool-arc-name-prefix* than pool-arc-max.
+ * 3. host is maxed: idle online runners carrying pool-host-label <= queued runs of the workflow (forge master 2026-12-19;
+ *    idle 0 is maxed without a queue read). Any idle runner beyond the queue means host takes the work.
+ * 4. fewer online runners named pool-arc-name-prefix* than pool-arc-max.
  * 5. the head's workflow declares the input (a head cut before it answers 422).
- * `runners` reads with runners-token when set, else with the job token; `api` reads the workflow file.
+ * `runners` reads with runners-token when set, else with the job token; `api` reads the queue and the workflow file.
  */
 async function choosePool(api, runners, i) {
     if (i['pool-enabled'] !== 'true')
@@ -35327,10 +35339,23 @@ async function choosePool(api, runners, i) {
     const online = rows.filter((r) => r.status === 'online');
     const idle = online.filter((r) => !r.busy && (r.labels ?? []).some((l) => l.name === hostLabel)).length;
     const arc = online.filter((r) => r.name.startsWith(prefix)).length;
-    const nums = `host idle ${idle}, arc registered ${arc} of max ${max}`;
-    if (idle > 0)
-        return host(nums);
-    if (arc >= max)
+    let nums = `host idle ${idle}, queued unread, arc registered ${arc} of max ${max}`;
+    if (idle > 0) {
+        if (arc >= max)
+            return host(`${nums}: both pools full`);
+        let queued;
+        try {
+            queued = await queuedRuns(api, i);
+        }
+        catch (e) {
+            return host(`${nums}: queue unreadable, failing open: ${e.message.slice(0, 120)}`);
+        }
+        nums = `host idle ${idle}, queued ${queued}, arc registered ${arc} of max ${max}`;
+        if (idle > queued)
+            return host(`${nums}: host has idle capacity`);
+        nums += ': host maxed (idle <= queued)';
+    }
+    else if (arc >= max)
         return host(`${nums}: both pools full`);
     let declared;
     try {
